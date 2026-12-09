@@ -146,17 +146,13 @@ class ToolStates(StatesGroup):
 
 
 # ============================================================
-# 🆕 PinnedResolver: يمنع DNS Rebinding عبر تثبيت IP لكل اسم نطاق
+# PinnedResolver: يمنع DNS Rebinding عبر تثبيت IP لكل اسم نطاق
 # ============================================================
 class PinnedResolver(aiohttp.abc.AbstractResolver):
-    """يحل كل اسم نطاق إلى قائمة IPs تم التحقق منها مسبقًا فقط."""
-
     def __init__(self, mapping: dict[str, list[str]]):
         self._mapping = mapping
 
-    async def resolve(
-        self, host: str, port: int = 0, family: int = socket.AF_INET
-    ) -> list[dict]:
+    async def resolve(self, host: str, port: int = 0, family: int = socket.AF_INET) -> list[dict]:
         ips = self._mapping.get(host, [host])
         results: list[dict] = []
         for ip in ips:
@@ -174,10 +170,7 @@ class PinnedResolver(aiohttp.abc.AbstractResolver):
         if not results:
             ip = ips[0]
             ip_family = socket.AF_INET6 if ":" in ip else socket.AF_INET
-            results = [{
-                "hostname": host, "host": ip, "port": port,
-                "family": ip_family, "proto": 0, "flags": 0,
-            }]
+            results = [{"hostname": host, "host": ip, "port": port, "family": ip_family, "proto": 0, "flags": 0}]
         return results
 
     async def close(self) -> None:
@@ -219,14 +212,12 @@ def _touch_user_sync(user_id: int) -> bool:
 
 
 def _record_action_sync(user_id: int, tool: str, target: str, summary: str) -> None:
-    # 🔧 أزلنا INSERT users المكرر (touch_user يُستدعى دائمًا قبلها)
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     with sqlite3.connect(DB_PATH, timeout=10) as conn:
         conn.execute(
             "INSERT INTO logs (user_id, tool, target, summary, created_at) VALUES (?, ?, ?, ?, ?)",
             (user_id, tool[:40], target[:80], summary[:300], now),
         )
-        # 🔧 رفعنا حد السجلات من 20 إلى 100
         conn.execute(
             """DELETE FROM logs WHERE user_id = ?
                AND id NOT IN (SELECT id FROM logs WHERE user_id = ? ORDER BY id DESC LIMIT 100)""",
@@ -278,7 +269,6 @@ def _solve_challenge_sync(user_id: int, answer: str) -> tuple[str, int]:
 
 
 def _admin_stats_sync() -> tuple[int, int, int, int]:
-    # 🔧 أعدنا تسمية s_total → challenges_solved
     with sqlite3.connect(DB_PATH, timeout=10) as conn:
         u_total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         u_banned = conn.execute("SELECT COUNT(*) FROM users WHERE is_banned = 1").fetchone()[0]
@@ -346,7 +336,7 @@ def esc(val: object) -> str:
 
 
 # ============================================================
-# 🆕 Retry helper لـ APIs الخارجية
+# Retry helper
 # ============================================================
 async def _fetch_json_with_retry(
     session: aiohttp.ClientSession, url: str, *, params: dict | None = None,
@@ -358,8 +348,7 @@ async def _fetch_json_with_retry(
             async with session.get(url, params=params) as resp:
                 if resp.status >= 500:
                     raise aiohttp.ClientResponseError(
-                        resp.request_info, resp.history,
-                        status=resp.status, message=f"HTTP {resp.status}",
+                        resp.request_info, resp.history, status=resp.status, message=f"HTTP {resp.status}"
                     )
                 return await resp.json(content_type=None)
         except Exception as e:
@@ -369,9 +358,6 @@ async def _fetch_json_with_retry(
     raise last_err if last_err else RuntimeError("فشل الاتصال بعدة محاولات")
 
 
-# ============================================================
-# القوائم
-# ============================================================
 def main_menu(user_id: int = 0) -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton(text="🛡️ Threat Intel", callback_data="act_threat"),
@@ -398,9 +384,6 @@ def main_menu(user_id: int = 0) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-# ============================================================
-# التحقق من النطاقات وحماية SSRF
-# ============================================================
 def clean_host(raw: str) -> str:
     val = raw.strip().lower()
     if "://" in val:
@@ -423,7 +406,6 @@ def clean_host(raw: str) -> str:
     try:
         return str(ipaddress.ip_address(val))
     except ValueError:
-        # 🆕 إن بدأ كعنوان IPv4 (أرقام ونقاط) لكنه غير صالح
         if re.fullmatch(r"[\d.]+", val):
             raise ValueError("عنوان IPv4 غير صالح.")
 
@@ -461,9 +443,6 @@ async def ensure_public_ip(host: str) -> str:
     return ips[0]
 
 
-# ============================================================
-# الأوامر الأساسية
-# ============================================================
 @dp.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext) -> None:
     allowed = await asyncio.to_thread(_touch_user_sync, message.from_user.id)
@@ -486,9 +465,6 @@ async def cmd_cancel(message: Message, state: FSMContext) -> None:
     await message.answer("✅ تم إلغاء العملية الحالية.", reply_markup=main_menu(message.from_user.id))
 
 
-# ============================================================
-# معالجات الأزرار
-# ============================================================
 @dp.callback_query(F.data == "act_threat")
 async def cb_threat(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(ToolStates.waiting_threat)
@@ -608,9 +584,6 @@ async def cb_hash(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
-# ============================================================
-# Threat Intelligence
-# ============================================================
 async def run_threat_intel(raw_target: str) -> str:
     target = raw_target.strip()
     domain: str | None = None
@@ -679,9 +652,6 @@ async def run_threat_intel(raw_target: str) -> str:
     )
 
 
-# ============================================================
-# CVE Center
-# ============================================================
 async def lookup_cve_details(raw_cve: str) -> str:
     cve_id = raw_cve.strip().upper()
     if not re.fullmatch(r"CVE-\d{4}-\d{4,7}", cve_id):
@@ -726,17 +696,12 @@ async def lookup_cve_details(raw_cve: str) -> str:
     )
 
 
-# ============================================================
-# 🆕 _fetch_pinned_url — إعادة كتابة كاملة باستخدام PinnedResolver
-# ============================================================
 async def _fetch_pinned_url(
     url: str, max_redirects: int = 5, timeout_total: float = 8.0,
 ) -> tuple[int, dict[str, str], str, str]:
-    """يتحقق من كل IP وكل تحويل، ثم يتصل عبر resolver يثبّت IP لكل hostname."""
     mapping: dict[str, list[str]] = {}
     current = url
     timeout = aiohttp.ClientTimeout(total=timeout_total)
-
     connector = aiohttp.TCPConnector(resolver=PinnedResolver(mapping), use_dns_cache=False)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         for _ in range(max_redirects + 1):
@@ -767,9 +732,6 @@ async def _fetch_pinned_url(
     raise ValueError("تجاوز الحد الأقصى لعدد التحويلات الآمنة.")
 
 
-# ============================================================
-# Web Security Audit
-# ============================================================
 def inspect_tls_sync(connect_host: str, server_name: str) -> str:
     ctx = ssl.create_default_context()
     with socket.create_connection((connect_host, 443), timeout=5) as sock:
@@ -831,9 +793,6 @@ async def run_web_security_audit(raw_domain: str) -> str:
     return "\n".join(lines)
 
 
-# ============================================================
-# 🆕 اختبار تحمّل محدود — يفرض ALLOWED_SCAN_TARGETS + PinnedResolver
-# ============================================================
 async def run_ddos_defense_check(raw_url: str) -> str:
     target = raw_url.strip()
     if not re.match(r"^https?://", target, flags=re.I):
@@ -918,9 +877,6 @@ async def run_ddos_defense_check(raw_url: str) -> str:
     )
 
 
-# ============================================================
-# Server Monitor
-# ============================================================
 async def get_server_metrics() -> str:
     disk = shutil.disk_usage("/")
     disk_used_gb = disk.used / (1024**3)
@@ -992,9 +948,6 @@ async def cb_monitor(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
-# ============================================================
-# Reports
-# ============================================================
 @dp.callback_query(F.data == "act_reports")
 async def cb_reports(callback: CallbackQuery) -> None:
     kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -1048,7 +1001,6 @@ def _find_arabic_font() -> str | None:
 
 
 def build_pdf_bytes(user_id: int, rows: list[tuple[str, str, str, str]]) -> bytes:
-    # 🔧 استبدلنا ln=True (مهجور في FPDF2) بـ ln()
     pdf = FPDF()
     pdf.add_page()
     font_path = _find_arabic_font()
@@ -1098,9 +1050,6 @@ async def cb_rep_pdf(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
-# ============================================================
-# Cyber Academy — 🆕 Rate limiting
-# ============================================================
 @dp.callback_query(F.data == "act_academy")
 async def cb_academy(callback: CallbackQuery) -> None:
     if not await allow_request(callback.from_user.id, cooldown=1.0):
@@ -1138,7 +1087,6 @@ async def cb_academy_lesson(callback: CallbackQuery) -> None:
 
 @dp.message(Command("solve"))
 async def cmd_solve(message: Message) -> None:
-    # 🆕 Rate limit
     if not await allow_request(message.from_user.id, cooldown=1.0):
         await message.answer("⏳ تمهل قليلًا قبل الإرسال التالي.")
         return
@@ -1161,9 +1109,6 @@ async def cmd_solve(message: Message) -> None:
         await message.answer("❌ إجابة غير صحيحة.")
 
 
-# ============================================================
-# Admin Center
-# ============================================================
 @dp.callback_query(F.data == "act_admin")
 async def cb_admin(callback: CallbackQuery) -> None:
     if callback.from_user.id not in ADMIN_IDS:
@@ -1210,7 +1155,6 @@ async def on_admin_ban(message: Message, state: FSMContext) -> None:
         return
     raw = (message.text or "").strip()
     if not raw.isdigit():
-        # 🆕 رسالة أوضح — نبقي الحالة حتى يستطيع الأدمن إعادة المحاولة
         await message.answer("❌ أرسل رقم ID صحيحًا (أرقام فقط)، أو أرسل /cancel للإلغاء.")
         return
     uid = int(raw)
@@ -1243,9 +1187,6 @@ async def on_admin_bcast(message: Message, state: FSMContext, bot: Bot) -> None:
     await message.answer(f"✅ أُرسلت لـ <code>{sent}</code> مستخدم.", parse_mode="HTML")
 
 
-# ============================================================
-# أدوات مساعدة
-# ============================================================
 async def fetch_ip_info(ip_raw: str) -> str:
     addr = ipaddress.ip_address(ip_raw.strip())
     if addr.is_private:
@@ -1280,9 +1221,6 @@ def eval_subnet(cidr_raw: str) -> str:
     return "\n".join(lines)
 
 
-# ============================================================
-# 🆕 trace_url — PinnedResolver
-# ============================================================
 async def trace_url(url_raw: str) -> str:
     target = url_raw.strip()
     if not re.match(r"^https?://", target, flags=re.I):
@@ -1396,9 +1334,6 @@ async def scan_ports(raw_target: str) -> str:
     )
 
 
-# ============================================================
-# 🆕 TXT parsing helper (يدعم multi-string TXT)
-# ============================================================
 def _txt_value(rr) -> str:
     try:
         if hasattr(rr, "strings"):
@@ -1539,9 +1474,6 @@ def eval_codec(raw: str) -> str:
     )
 
 
-# ============================================================
-# مشغل الأدوات الموحد
-# ============================================================
 async def execute_tool(message: Message, state: FSMContext, func, tool_name: str, threaded: bool = False) -> None:
     allowed = await asyncio.to_thread(_touch_user_sync, message.from_user.id)
     if not allowed:
@@ -1569,4 +1501,91 @@ async def execute_tool(message: Message, state: FSMContext, func, tool_name: str
 
 
 @dp.message(ToolStates.waiting_threat, F.text)
-async def h_threat(m: Message
+async def h_threat(m: Message, s: FSMContext) -> None:
+    await execute_tool(m, s, run_threat_intel, "Threat Intelligence")
+
+
+@dp.message(ToolStates.waiting_cve, F.text)
+async def h_cve(m: Message, s: FSMContext) -> None:
+    await execute_tool(m, s, lookup_cve_details, "CVE Center")
+
+
+@dp.message(ToolStates.waiting_websec, F.text)
+async def h_websec(m: Message, s: FSMContext) -> None:
+    await execute_tool(m, s, run_web_security_audit, "Web Security")
+
+
+@dp.message(ToolStates.waiting_ddos_test, F.text)
+async def h_ddos(m: Message, s: FSMContext) -> None:
+    await execute_tool(m, s, run_ddos_defense_check, "Limited Load Test")
+
+
+@dp.message(ToolStates.waiting_ip, F.text)
+async def h_ip(m: Message, s: FSMContext) -> None:
+    await execute_tool(m, s, fetch_ip_info, "IP Lookup")
+
+
+@dp.message(ToolStates.waiting_ports, F.text)
+async def h_ports(m: Message, s: FSMContext) -> None:
+    await execute_tool(m, s, scan_ports, "TCP Ports")
+
+
+@dp.message(ToolStates.waiting_dns, F.text)
+async def h_dns(m: Message, s: FSMContext) -> None:
+    await execute_tool(m, s, lambda x: query_dns(clean_host(x)), "DNS Lookup", threaded=True)
+
+
+@dp.message(ToolStates.waiting_mail, F.text)
+async def h_mail(m: Message, s: FSMContext) -> None:
+    await execute_tool(m, s, lambda x: query_mail_security(clean_host(x)), "Mail Security", threaded=True)
+
+
+@dp.message(ToolStates.waiting_url, F.text)
+async def h_url(m: Message, s: FSMContext) -> None:
+    await execute_tool(m, s, trace_url, "URL Trace")
+
+
+@dp.message(ToolStates.waiting_subnet, F.text)
+async def h_subnet(m: Message, s: FSMContext) -> None:
+    await execute_tool(m, s, eval_subnet, "CIDR Calculator", threaded=True)
+
+
+@dp.message(ToolStates.waiting_username, F.text)
+async def h_user(m: Message, s: FSMContext) -> None:
+    await execute_tool(m, s, check_username_availability, "Username Check")
+
+
+@dp.message(ToolStates.waiting_pass, F.text)
+async def h_pass(m: Message, s: FSMContext) -> None:
+    await execute_tool(m, s, eval_password, "Password Audit", threaded=True)
+
+
+@dp.message(ToolStates.waiting_hash, F.text)
+async def h_hash(m: Message, s: FSMContext) -> None:
+    await execute_tool(m, s, eval_hash, "Hash Lab", threaded=True)
+
+
+@dp.message(ToolStates.waiting_codec, F.text)
+async def h_codec(m: Message, s: FSMContext) -> None:
+    await execute_tool(m, s, eval_codec, "Codec / JWT", threaded=True)
+
+
+@dp.message(F.text)
+async def on_fallback(message: Message) -> None:
+    allowed = await asyncio.to_thread(_touch_user_sync, message.from_user.id)
+    if not allowed:
+        return
+    await message.answer("اختر أداة من القائمة بالأسفل:", reply_markup=main_menu(message.from_user.id))
+
+
+async def main() -> None:
+    if not TOKEN:
+        raise RuntimeError("لم يتم العثور على BOT_TOKEN في متغيرات البيئة.")
+    await asyncio.to_thread(_init_db_sync)
+    bot = Bot(token=TOKEN)
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
