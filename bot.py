@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 
 import aiohttp
 import dns.resolver
-from aiogram import Bot, Dispatcher, F
+from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -64,6 +64,24 @@ def _build_dispatcher() -> Dispatcher:
 
 dp = _build_dispatcher()
 _last_action_time: dict[int, float] = {}
+
+
+class UserAccessMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        user = data.get("event_from_user") or getattr(event, "from_user", None)
+        if user is not None:
+            allowed = await asyncio.to_thread(_touch_user_sync, user.id)
+            if not allowed:
+                if isinstance(event, CallbackQuery):
+                    await event.answer("⛔ تم تقييد وصولك إلى البوت.", show_alert=True)
+                elif isinstance(event, Message):
+                    await event.answer("⛔ تم تقييد وصولك إلى البوت.")
+                return None
+        return await handler(event, data)
+
+
+dp.message.middleware(UserAccessMiddleware())
+dp.callback_query.middleware(UserAccessMiddleware())
 
 COMMON_PORTS = [21, 22, 25, 53, 80, 110, 143, 443, 465, 587, 993, 995, 3306, 5432, 8080, 8443]
 PORT_NAMES = {
@@ -152,25 +170,24 @@ class PinnedResolver(aiohttp.abc.AbstractResolver):
     def __init__(self, mapping: dict[str, list[str]]):
         self._mapping = mapping
 
-    async def resolve(self, host: str, port: int = 0, family: int = socket.AF_INET) -> list[dict]:
-        ips = self._mapping.get(host, [host])
+    async def resolve(self, host: str, port: int = 0, family: int = socket.AF_UNSPEC) -> list[dict]:
+        ips = self._mapping.get(host)
+        if not ips:
+            raise OSError(f"Host {host!r} was not resolved and pinned before connection")
         results: list[dict] = []
         for ip in ips:
-            try:
-                ip_obj = ipaddress.ip_address(ip)
-            except ValueError:
-                continue
+            ip_obj = ipaddress.ip_address(ip)
+            if not ip_obj.is_global:
+                raise OSError("Resolver refused a non-public address")
             ip_family = socket.AF_INET6 if ip_obj.version == 6 else socket.AF_INET
             if family not in (socket.AF_UNSPEC, ip_family):
                 continue
             results.append({
-                "hostname": host, "host": ip, "port": port,
+                "hostname": host, "host": str(ip_obj), "port": port,
                 "family": ip_family, "proto": 0, "flags": 0,
             })
         if not results:
-            ip = ips[0]
-            ip_family = socket.AF_INET6 if ":" in ip else socket.AF_INET
-            results = [{"hostname": host, "host": ip, "port": port, "family": ip_family, "proto": 0, "flags": 0}]
+            raise OSError("No pinned address matches the requested address family")
         return results
 
     async def close(self) -> None:
@@ -295,16 +312,26 @@ def _active_users_sync() -> list[int]:
 
 def _db_rate_ok_sync(user_id: int, cooldown: float) -> bool:
     now = time.time()
-    with sqlite3.connect(DB_PATH, timeout=10) as conn:
-        row = conn.execute("SELECT last_ts FROM rate_limits WHERE user_id = ?", (user_id,)).fetchone()
-        if row and (now - float(row[0])) < cooldown:
-            return False
-        conn.execute(
-            """INSERT INTO rate_limits (user_id, last_ts) VALUES (?, ?)
-               ON CONFLICT(user_id) DO UPDATE SET last_ts = excluded.last_ts""",
-            (user_id, now),
-        )
-    return True
+    with sqlite3.connect(DB_PATH, timeout=10, isolation_level=None) as conn:
+        conn.execute("PRAGMA busy_timeout = 10000")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT last_ts FROM rate_limits WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            if row and (now - float(row[0])) < cooldown:
+                conn.execute("ROLLBACK")
+                return False
+            conn.execute(
+                """INSERT INTO rate_limits (user_id, last_ts) VALUES (?, ?)
+                   ON CONFLICT(user_id) DO UPDATE SET last_ts = excluded.last_ts""",
+                (user_id, now),
+            )
+            conn.execute("COMMIT")
+            return True
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
 
 
 def _db_healthcheck_sync() -> tuple[bool, float]:
@@ -318,16 +345,17 @@ def _db_healthcheck_sync() -> tuple[bool, float]:
 
 
 async def allow_request(user_id: int, cooldown: float = 1.5) -> bool:
-    now = time.monotonic()
-    stale = [k for k, v in _last_action_time.items() if now - v > 300.0]
-    for k in stale:
-        del _last_action_time[k]
-    prev = _last_action_time.get(user_id, 0.0)
-    if now - prev < cooldown:
-        return False
-    _last_action_time[user_id] = now
     if DB_RATE_LIMIT:
         return await asyncio.to_thread(_db_rate_ok_sync, user_id, cooldown)
+
+    now = time.monotonic()
+    stale = [k for k, v in _last_action_time.items() if now - v > 300.0]
+    for key in stale:
+        del _last_action_time[key]
+    previous = _last_action_time.get(user_id, 0.0)
+    if now - previous < cooldown:
+        return False
+    _last_action_time[user_id] = now
     return True
 
 
@@ -350,7 +378,12 @@ async def _fetch_json_with_retry(
                     raise aiohttp.ClientResponseError(
                         resp.request_info, resp.history, status=resp.status, message=f"HTTP {resp.status}"
                     )
-                return await resp.json(content_type=None)
+                if resp.status >= 400:
+                    resp.raise_for_status()
+                body = await resp.content.read(1_000_001)
+                if len(body) > 1_000_000:
+                    raise ValueError("استجابة الخدمة أكبر من الحد المسموح.")
+                return json.loads(body.decode("utf-8", errors="strict"))
         except Exception as e:
             last_err = e
             if attempt < retries:
@@ -382,6 +415,21 @@ def main_menu(user_id: int = 0) -> InlineKeyboardMarkup:
     if user_id in ADMIN_IDS:
         rows.append([InlineKeyboardButton(text="👑 Admin Center", callback_data="act_admin")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def require_allowed_scan_target(host: str) -> str:
+    if not ALLOWED_SCAN_TARGETS:
+        raise ValueError("الفحص النشط معطّل: يجب ضبط ALLOWED_SCAN_TARGETS.")
+    canonical = clean_host(host)
+    allowed = set()
+    for item in ALLOWED_SCAN_TARGETS:
+        try:
+            allowed.add(clean_host(item))
+        except ValueError:
+            logger.warning("Ignoring invalid ALLOWED_SCAN_TARGETS entry: %r", item)
+    if canonical not in allowed:
+        raise ValueError("الهدف غير موجود في قائمة ALLOWED_SCAN_TARGETS.")
+    return canonical
 
 
 def clean_host(raw: str) -> str:
@@ -763,11 +811,13 @@ async def run_web_security_audit(raw_domain: str) -> str:
     try:
         status, hdrs, _, _ = await _fetch_pinned_url(f"https://{domain}")
         lines.append(f"• <b>الاستجابة:</b> <code>{status}</code>")
-        lines.append(f"• <b>Server:</b> <code>{esc(hdrs.get('Server', 'غير معلن')[:60])}</code>")
-        lines.append("\n<b>ترويسات الحماية:</b>")
-        present = sum(1 for h in SECURITY_HEADERS if h in hdrs)
+        normalized_headers = {str(k).lower(): str(v) for k, v in hdrs.items()}
+        server_header = normalized_headers.get("server", "غير معلن")
+        lines.append(f"• <b>Server:</b> <code>{esc(server_header[:60])}</code>")
+        lines.append("\\n<b>ترويسات الحماية:</b>")
+        present = sum(1 for h in SECURITY_HEADERS if h.lower() in normalized_headers)
         for h in SECURITY_HEADERS:
-            lines.append(f"  {'✅' if h in hdrs else '❌'} <code>{h}</code>")
+            lines.append(f"  {'✅' if h.lower() in normalized_headers else '❌'} <code>{h}</code>")
         lines.append(f"• <b>نسبة الاكتمال:</b> <code>{round(present / len(SECURITY_HEADERS) * 100)}%</code>")
     except Exception as e:
         logger.debug("Headers fetch failed: %s", e)
@@ -804,10 +854,9 @@ async def run_ddos_defense_check(raw_url: str) -> str:
     if parts.username or parts.password:
         raise ValueError("الروابط التي تحتوي على بيانات دخول مرفوضة.")
 
-    host = parts.hostname
-    if ALLOWED_SCAN_TARGETS and host.lower() not in ALLOWED_SCAN_TARGETS:
-        raise ValueError("الهدف غير موجود في قائمة الأهداف المسموحة (ALLOWED_SCAN_TARGETS).")
-
+    host = require_allowed_scan_target(parts.hostname)
+    if parts.port not in (None, 80, 443):
+        raise ValueError("اختبار التحمل يسمح فقط بالمنافذ القياسية 80 و443.")
     ips = await resolve_validated_ips(host)
     pinned_ip = ips[0]
 
@@ -1000,6 +1049,15 @@ def _find_arabic_font() -> str | None:
     return None
 
 
+def _pdf_text(value: str) -> str:
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+        return get_display(arabic_reshaper.reshape(value))
+    except ImportError:
+        return value
+
+
 def build_pdf_bytes(user_id: int, rows: list[tuple[str, str, str, str]]) -> bytes:
     pdf = FPDF()
     pdf.add_page()
@@ -1009,7 +1067,7 @@ def build_pdf_bytes(user_id: int, rows: list[tuple[str, str, str, str]]) -> byte
         pdf.set_font("CustomFont", "", 14)
     else:
         pdf.set_font("Helvetica", "B", 15)
-    pdf.cell(0, 10, "CyberSec & Defense Suite - Audit Report")
+    pdf.cell(0, 10, _pdf_text("CyberSec & Defense Suite - Audit Report"))
     pdf.ln(12)
 
     if font_path:
@@ -1018,7 +1076,7 @@ def build_pdf_bytes(user_id: int, rows: list[tuple[str, str, str, str]]) -> byte
         pdf.set_font("Helvetica", "", 10)
 
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
-    pdf.cell(0, 8, f"User ID: {user_id} | UTC: {stamp}")
+    pdf.cell(0, 8, _pdf_text(f"User ID: {user_id} | UTC: {stamp}"))
     pdf.ln(12)
 
     if not rows:
@@ -1032,8 +1090,8 @@ def build_pdf_bytes(user_id: int, rows: list[tuple[str, str, str, str]]) -> byte
             else:
                 l1 = f"{idx}. [{ts}] {tool} -> {target}".encode("latin-1", "replace").decode("latin-1")
                 l2 = f"   {clean}".encode("latin-1", "replace").decode("latin-1")
-            pdf.multi_cell(0, 6, l1)
-            pdf.multi_cell(0, 6, l2)
+            pdf.multi_cell(0, 6, _pdf_text(l1))
+            pdf.multi_cell(0, 6, _pdf_text(l2))
             pdf.ln(2)
 
     buf = io.BytesIO()
@@ -1309,27 +1367,14 @@ async def probe_port(ip: str, port: int, sem: asyncio.Semaphore) -> tuple[int, b
 
 
 async def scan_ports(raw_target: str) -> str:
-    target = raw_target.strip().lower()
-    if ALLOWED_SCAN_TARGETS and target not in ALLOWED_SCAN_TARGETS:
-        if clean_host(target) not in ALLOWED_SCAN_TARGETS:
-            raise ValueError("الهدف غير موجود في ALLOWED_SCAN_TARGETS.")
-    try:
-        ip_obj = ipaddress.ip_address(target)
-        if not ip_obj.is_global:
-            raise ValueError("يُسمح بفحص العناوين العامة فقط.")
-        ip = str(ip_obj)
-        host = ip
-    except ValueError as err:
-        if "العامة" in str(err) or "ALLOWED_SCAN_TARGETS" in str(err):
-            raise
-        host = clean_host(target)
-        ip = await ensure_public_ip(host)
+    host = require_allowed_scan_target(raw_target.strip())
+    ip = await ensure_public_ip(host)
     sem = asyncio.Semaphore(5)
     results = await asyncio.gather(*(probe_port(ip, p, sem) for p in COMMON_PORTS))
     opened = [(p, ms) for p, ok, ms in results if ok]
     if not opened:
         return f"🔌 <code>{esc(host)}</code> — لا توجد منافذ مفتوحة."
-    return f"🔌 <b>منافذ مفتوحة:</b> <code>{esc(host)}</code>\n" + "\n".join(
+    return f"🔌 <b>منافذ مفتوحة:</b> <code>{esc(host)}</code>\\n" + "\\n".join(
         f"  🟢 <code>{p}</code> ({PORT_NAMES.get(p, 'TCP')}) — {ms} ms" for p, ms in opened
     )
 
@@ -1423,7 +1468,7 @@ def eval_password(pwd: str) -> str:
     pat = ", ".join(patterns) if patterns else "لا أنماط شائعة"
     return (
         f"📏 <b>تقييم كلمة المرور:</b>\n"
-        f"• <b>الطول:</b> {length} | <b>الإنتروبيا:</b> {round(shannon, 2)} | <b>Bits:</b> {bits}\n"
+        f"• <b>الطول:</b> {length} | <b>تنوع الأحرف:</b> {round(shannon, 2)} | <b>حد نظري تقريبي:</b> {bits} bits\n"
         f"• <b>الأنماط:</b> {esc(pat)}\n"
         f"• <b>التقييم:</b> <b>{verdict}</b>"
     )
